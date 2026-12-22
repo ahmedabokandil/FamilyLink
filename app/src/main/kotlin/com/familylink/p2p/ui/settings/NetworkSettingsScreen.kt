@@ -1,5 +1,6 @@
 package com.familylink.p2p.ui.settings
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,6 +24,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -41,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.familylink.core.data.db.RelayConfigEntity
 import com.familylink.core.data.db.RelayType
+import com.familylink.core.p2p.BackgroundMode
 import com.familylink.p2p.FamilyLinkApp
 import kotlinx.coroutines.launch
 
@@ -55,8 +58,12 @@ fun NetworkSettingsScreen(
     val identity by app.repository.observeIdentity().collectAsState(initial = null)
     val relays by app.repository.observeRelays().collectAsState(initial = emptyList())
     val coordinator by app.coordinator.collectAsState()
+    val backgroundMode by app.backgroundMode.collectAsState()
     val connectedRelays by (coordinator?.connectedRelays ?: remember {
         kotlinx.coroutines.flow.MutableStateFlow(emptySet())
+    }).collectAsState()
+    val isWifiDirectScanning by (coordinator?.wifiDirectTransport?.isDiscovering ?: remember {
+        kotlinx.coroutines.flow.MutableStateFlow(false)
     }).collectAsState()
 
     var newUrl by remember { mutableStateOf("") }
@@ -100,10 +107,19 @@ fun NetworkSettingsScreen(
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         OutlinedButton(
-                            onClick = { coordinator?.wifiDirectTransport?.triggerDiscovery() },
+                            onClick = {
+                                if (isWifiDirectScanning) {
+                                    coordinator?.wifiDirectTransport?.stopDiscovery()
+                                } else {
+                                    coordinator?.wifiDirectTransport?.triggerDiscovery()
+                                }
+                            },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Scan Nearby Wi-Fi Direct Devices")
+                            Text(
+                                if (isWifiDirectScanning) "Scanning Wi-Fi Direct... (Tap to Stop)"
+                                else "Scan Nearby Wi-Fi Direct Devices"
+                            )
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         Button(
@@ -111,6 +127,48 @@ fun NetworkSettingsScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("Identity Backup & 33-Word Recovery")
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text("Battery & Background Mode", fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Controls background relay keepalive cadence and whether the P2P daemon stays running while the app is closed.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        BackgroundMode.entries.forEach { mode ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { app.setBackgroundMode(mode) }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = backgroundMode == mode,
+                                    onClick = { app.setBackgroundMode(mode) }
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = mode.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = mode.description,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
                         }
                     }
                 }

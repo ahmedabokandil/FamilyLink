@@ -64,7 +64,7 @@ fun ActiveCallScreen(
     val callState by controller.callState.collectAsState()
     val localVideo by controller.localVideoTrack.collectAsState()
     val remoteVideos by controller.remoteVideoTracks.collectAsState()
-    val eglContext = controller.engine.eglBase.eglBaseContext
+    val eglContext by controller.engine.eglContext.collectAsState()
 
     LaunchedEffect(callState.status) {
         if (callState.status == CallSessionStatus.IDLE || callState.status == CallSessionStatus.ENDED) {
@@ -129,7 +129,8 @@ fun ActiveCallScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp)
             ) {
-                if (screenSharingPeer != null && remoteVideos[screenSharingPeer.peerId] != null) {
+                val activeEgl = eglContext
+                if (screenSharingPeer != null && remoteVideos[screenSharingPeer.peerId] != null && activeEgl != null) {
                     // Auto-pinned screen share view
                     Column(modifier = Modifier.fillMaxSize()) {
                         Box(
@@ -140,7 +141,7 @@ fun ActiveCallScreen(
                         ) {
                             WebRtcVideoRenderer(
                                 videoTrack = remoteVideos[screenSharingPeer.peerId],
-                                eglContext = eglContext,
+                                eglContext = activeEgl,
                                 modifier = Modifier.fillMaxSize()
                             )
                             Surface(
@@ -196,10 +197,10 @@ fun ActiveCallScreen(
                                     .background(Color(0xFF1E293B)),
                                 contentAlignment = Alignment.Center
                             ) {
-                                if (track != null && participant.videoEnabled) {
+                                if (track != null && participant.videoEnabled && activeEgl != null) {
                                     WebRtcVideoRenderer(
                                         videoTrack = track,
-                                        eglContext = eglContext,
+                                        eglContext = activeEgl,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 } else {
@@ -236,7 +237,7 @@ fun ActiveCallScreen(
                 }
 
                 // Local PiP video overlay
-                if (localVideo != null && (callState.localVideoEnabled || callState.localScreenSharing)) {
+                if (localVideo != null && activeEgl != null && (callState.localVideoEnabled || callState.localScreenSharing)) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
@@ -247,7 +248,7 @@ fun ActiveCallScreen(
                     ) {
                         WebRtcVideoRenderer(
                             videoTrack = localVideo,
-                            eglContext = eglContext,
+                            eglContext = activeEgl,
                             mirror = !callState.localScreenSharing,
                             zOrderMediaOverlay = true,
                             modifier = Modifier.fillMaxSize()

@@ -1,6 +1,10 @@
 package com.familylink.core.p2p.transport
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.util.Log
@@ -10,6 +14,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -35,6 +40,12 @@ import java.util.concurrent.ConcurrentHashMap
  * Direct zero-internet LAN transport using Android NSD (mDNS `_famlink._tcp.`)
  * and length-prefixed TCP sockets. Automatically discovers nearby family devices
  * on the same Wi-Fi router or personal hotspot.
+ *
+ * Battery-aware design:
+ * - Active mDNS discovery only runs while on Wi-Fi AND in the foreground so Wi-Fi
+ *   multicast filters do not wake the chip while the screen is off or on mobile data.
+ * - The lightweight TCP listener remains bound while started so previously discovered
+ *   LAN peers can still reach this device directly without multicast probing.
  */
 class LanNsdTransport(
     private val context: Context,
@@ -52,11 +63,24 @@ class LanNsdTransport(
     override val reachablePeers: StateFlow<Map<String, PeerEndpoint>> = _reachablePeers.asStateFlow()
 
     private val peerEndpoints = ConcurrentHashMap<String, PeerEndpoint>()
+    private val nsdLock = Any()
+
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var started = false
+
+    @Volatile
+    private var inForeground = true
+
+    @Volatile
+    private var onWifi = false
 
     @Volatile
     var listeningPort: Int = 0
@@ -72,8 +96,16 @@ class LanNsdTransport(
     fun registerPeerHint(peerId: String, host: String, port: Int) {
         if (peerId == localPeerId || host.isBlank() || port <= 0) return
         val ep = PeerEndpoint(peerId = peerId, kind = TransportKind.LAN, host = host, port = port)
-        peerEndpoints[peerId] = ep
-        _reachablePeers.update { peerEndpoints.toMap() }
+        val previous = peerEndpoints.put(peerId, ep)
+        if (previous != ep) {
+            _reachablePeers.update { peerEndpoints.toMap() }
+        }
+    }
+
+    fun setForeground(foreground: Boolean) {
+        if (inForeground == foreground) return
+        inForeground = foreground
+        reconcileNsdState()
     }
 
     override suspend fun start() {
@@ -82,6 +114,7 @@ class LanNsdTransport(
             val socket = ServerSocket(0)
             serverSocket = socket
             listeningPort = socket.localPort
+            started = true
 
             acceptJob = scope.launch {
                 while (isActive && !socket.isClosed) {
@@ -89,16 +122,21 @@ class LanNsdTransport(
                         val client = socket.accept()
                         launch { handleIncomingSocket(client) }
                     } catch (e: Exception) {
-                        if (isActive) Log.w(TAG, "LAN accept loop error: ${e.message}")
+                        if (!isActive || socket.isClosed) break
+                        Log.w(TAG, "LAN accept loop error: ${e.message}")
+                        delay(500L)
                     }
                 }
             }
 
-            startNsd(listeningPort)
+            registerWifiMonitor()
+            reconcileNsdState()
         }
     }
 
     override suspend fun stop() {
+        started = false
+        unregisterWifiMonitor()
         acceptJob?.cancel()
         acceptJob = null
         try {
@@ -107,7 +145,7 @@ class LanNsdTransport(
         }
         serverSocket = null
         listeningPort = 0
-        stopNsd()
+        stopNsdAll()
         peerEndpoints.clear()
         _reachablePeers.value = emptyMap()
     }
@@ -170,8 +208,80 @@ class LanNsdTransport(
         }
     }
 
-    private fun startNsd(port: Int) {
-        val manager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
+    private fun registerWifiMonitor() {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        connectivityManager = cm
+        onWifi = hasActiveWifi(cm)
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                onWifi = true
+                reconcileNsdState()
+            }
+
+            override fun onLost(network: Network) {
+                onWifi = hasActiveWifi(cm)
+                reconcileNsdState()
+            }
+        }
+        wifiCallback = callback
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        try {
+            cm.registerNetworkCallback(request, callback)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register Wi-Fi callback: ${e.message}")
+            onWifi = true
+        }
+    }
+
+    private fun unregisterWifiMonitor() {
+        val cm = connectivityManager ?: return
+        val cb = wifiCallback ?: return
+        try {
+            cm.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+        }
+        wifiCallback = null
+        connectivityManager = null
+    }
+
+    private fun hasActiveWifi(cm: ConnectivityManager): Boolean {
+        return try {
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun reconcileNsdState() = synchronized(nsdLock) {
+        val port = listeningPort
+        if (!started || port <= 0 || !onWifi) {
+            stopNsdDiscoveryLocked()
+            stopNsdRegistrationLocked()
+            return
+        }
+
+        // Advertise service while on Wi-Fi so foregrounded family peers can find us
+        if (registrationListener == null) {
+            startNsdRegistrationLocked(port)
+        }
+
+        // Only run active mDNS discovery in the foreground to avoid background Wi-Fi wakeups
+        if (inForeground) {
+            if (discoveryListener == null) {
+                startNsdDiscoveryLocked()
+            }
+        } else {
+            stopNsdDiscoveryLocked()
+        }
+    }
+
+    private fun startNsdRegistrationLocked(port: Int) {
+        val manager = nsdManager ?: (context.getSystemService(Context.NSD_SERVICE) as? NsdManager) ?: return
         nsdManager = manager
 
         val serviceInfo = NsdServiceInfo().apply {
@@ -187,6 +297,9 @@ class LanNsdTransport(
             }
             override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
                 Log.w(TAG, "NSD registration failed: $errorCode")
+                synchronized(nsdLock) {
+                    if (registrationListener === this) registrationListener = null
+                }
             }
             override fun onServiceUnregistered(info: NsdServiceInfo) {}
             override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {}
@@ -195,8 +308,14 @@ class LanNsdTransport(
         try {
             manager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, regListener)
         } catch (e: Exception) {
+            registrationListener = null
             Log.w(TAG, "NSD register exception: ${e.message}")
         }
+    }
+
+    private fun startNsdDiscoveryLocked() {
+        val manager = nsdManager ?: (context.getSystemService(Context.NSD_SERVICE) as? NsdManager) ?: return
+        nsdManager = manager
 
         val discListener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {}
@@ -226,33 +345,45 @@ class LanNsdTransport(
 
             override fun onServiceLost(service: NsdServiceInfo) {}
             override fun onDiscoveryStopped(serviceType: String) {}
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                synchronized(nsdLock) {
+                    if (discoveryListener === this) discoveryListener = null
+                }
+            }
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
         }
         discoveryListener = discListener
         try {
             manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discListener)
         } catch (e: Exception) {
+            discoveryListener = null
             Log.w(TAG, "NSD discovery exception: ${e.message}")
         }
     }
 
-    private fun stopNsd() {
+    private fun stopNsdRegistrationLocked() {
         val manager = nsdManager ?: return
-        registrationListener?.let {
-            try {
-                manager.unregisterService(it)
-            } catch (_: Exception) {
-            }
-        }
-        discoveryListener?.let {
-            try {
-                manager.stopServiceDiscovery(it)
-            } catch (_: Exception) {
-            }
-        }
+        val listener = registrationListener ?: return
         registrationListener = null
+        try {
+            manager.unregisterService(listener)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun stopNsdDiscoveryLocked() {
+        val manager = nsdManager ?: return
+        val listener = discoveryListener ?: return
         discoveryListener = null
+        try {
+            manager.stopServiceDiscovery(listener)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun stopNsdAll() = synchronized(nsdLock) {
+        stopNsdDiscoveryLocked()
+        stopNsdRegistrationLocked()
     }
 
     private fun findLocalIpv4Address(): String? {
@@ -283,3 +414,4 @@ class LanNsdTransport(
         private const val MAX_FRAME_BYTES = 4 * 1024 * 1024
     }
 }
+

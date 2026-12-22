@@ -10,11 +10,13 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.familylink.core.p2p.BackgroundMode
 import com.familylink.p2p.FamilyLinkApp
 import com.familylink.p2p.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
@@ -33,10 +35,16 @@ class P2pDaemonService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_IDLE
+        val app = application as FamilyLinkApp
+        val mode = app.readSavedBackgroundMode()
+
         val statusText = when (action) {
             ACTION_MEDIA_PROJECTION -> "Screen sharing active in FamilyLink call"
             ACTION_ACTIVE_CALL -> "FamilyLink P2P call in progress"
-            else -> "Listening via LAN, Wi-Fi Direct & P2P relays"
+            else -> when (mode) {
+                BackgroundMode.ALWAYS_REACHABLE -> "Listening via LAN & P2P relays (Always Reachable)"
+                else -> "Listening via LAN & low-power P2P relay"
+            }
         }
         val notification = buildStatusNotification(statusText)
 
@@ -65,14 +73,26 @@ class P2pDaemonService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
-        val app = application as FamilyLinkApp
+        if (action == ACTION_IDLE && mode == BackgroundMode.BATTERY_SAVER) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         scope.launch {
             val identity = app.repository.getIdentity()
             if (identity != null) {
                 app.ensureP2pStarted(identity.peerId)
+            } else {
+                // No identity created yet: don't keep an empty foreground service running
+                stopSelf()
             }
         }
-        return START_STICKY
+        return if (mode == BackgroundMode.BATTERY_SAVER) START_NOT_STICKY else START_STICKY
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -117,3 +137,4 @@ class P2pDaemonService : Service() {
         private const val NOTIFICATION_ID = 1001
     }
 }
+

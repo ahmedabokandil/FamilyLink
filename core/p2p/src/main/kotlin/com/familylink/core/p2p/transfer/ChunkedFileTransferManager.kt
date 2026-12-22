@@ -36,7 +36,13 @@ class ChunkedFileTransferManager(
     )
 
     private val incomingSessions = ConcurrentHashMap<String, IncomingSession>()
-    private val outgoingCache = ConcurrentHashMap<String, List<FileChunkPayload>>()
+    private val outgoingCache: MutableMap<String, List<FileChunkPayload>> = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, List<FileChunkPayload>>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<FileChunkPayload>>?): Boolean {
+                return size > MAX_OUTGOING_CACHE_FILES
+            }
+        }
+    )
 
     private val _transferProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
     val transferProgress: StateFlow<Map<String, Float>> = _transferProgress.asStateFlow()
@@ -195,5 +201,6 @@ class ChunkedFileTransferManager(
 
     companion object {
         const val DEFAULT_CHUNK_SIZE = 64 * 1024
+        private const val MAX_OUTGOING_CACHE_FILES = 10
     }
 }
