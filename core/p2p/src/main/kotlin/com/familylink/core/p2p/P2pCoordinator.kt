@@ -161,6 +161,14 @@ class P2pCoordinator(
         relayTransport.refreshRelays()
     }
 
+    suspend fun updatePowerState(mode: BackgroundMode, inForeground: Boolean) {
+        lanTransport.setForeground(inForeground)
+        if (!inForeground) {
+            wifiDirectTransport.stopDiscovery()
+        }
+        relayTransport.updatePowerPolicy(mode, inForeground)
+    }
+
     suspend fun sendPeerHello(peerId: String) {
         val me = repository.getIdentity() ?: return
         val peer = repository.getPeer(peerId) ?: return

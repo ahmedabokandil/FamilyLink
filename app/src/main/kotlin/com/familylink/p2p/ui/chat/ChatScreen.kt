@@ -578,7 +578,7 @@ private fun MessageBubble(
                 val path = message.mediaPath
                 if (path != null && message.mediaMime?.startsWith("image/") == true) {
                     val bmp = remember(path) {
-                        runCatching { BitmapFactory.decodeFile(path) }.getOrNull()
+                        runCatching { decodeSampledBitmap(path, maxDimensionPx = 720) }.getOrNull()
                     }
                     if (bmp != null) {
                         Image(
@@ -677,3 +677,16 @@ private fun copyUriToLocalMedia(context: Context, uri: Uri): Triple<File, String
         null
     }
 }
+
+private fun decodeSampledBitmap(path: String, maxDimensionPx: Int): android.graphics.Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sampleSize = 1
+    while (bounds.outWidth / sampleSize > maxDimensionPx || bounds.outHeight / sampleSize > maxDimensionPx) {
+        sampleSize *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    return BitmapFactory.decodeFile(path, decodeOpts)
+}
+

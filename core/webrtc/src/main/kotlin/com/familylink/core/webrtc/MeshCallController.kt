@@ -222,18 +222,23 @@ class MeshCallController(
         broadcastMediaState()
     }
 
+    private var cameraEnabledBeforeScreenShare: Boolean = false
+
     fun toggleCamera() {
         val next = !_callState.value.localVideoEnabled
-        if (next && engine.localCameraTrack == null) {
+        if (next) {
+            val hadTrack = engine.localCameraTrack != null
             val profile = AdaptiveBitratePolicy.profileForParticipantCount(_callState.value.participants.size + 1)
-            engine.startCameraCapture(profile)
+            engine.resumeCameraCapture(profile)
             val track = engine.localCameraTrack
-            if (track != null) {
+            if (track != null && !_callState.value.localScreenSharing) {
                 _localVideoTrack.value = track
-                videoSenders.values.forEach { sender -> sender.setTrack(track, false) }
+                if (!hadTrack) {
+                    videoSenders.values.forEach { sender -> sender.setTrack(track, false) }
+                }
             }
         } else {
-            engine.localCameraTrack?.setEnabled(next)
+            engine.pauseCameraCapture()
         }
         _callState.update { it.copy(localVideoEnabled = next) }
         broadcastMediaState()
@@ -250,9 +255,19 @@ class MeshCallController(
     }
 
     fun startScreenShare(mediaProjectionData: Intent) {
+        cameraEnabledBeforeScreenShare = _callState.value.localVideoEnabled
+        // Stop camera sensor capture while screen sharing so both never run concurrently
+        engine.pauseCameraCapture()
+
         val screenTrack = engine.startScreenShare(mediaProjectionData) {
             stopScreenShare()
-        } ?: return
+        } ?: run {
+            if (cameraEnabledBeforeScreenShare) {
+                val profile = AdaptiveBitratePolicy.profileForParticipantCount(_callState.value.participants.size + 1)
+                engine.resumeCameraCapture(profile)
+            }
+            return
+        }
         _localVideoTrack.value = screenTrack
         videoSenders.values.forEach { sender ->
             sender.setTrack(screenTrack, false)
@@ -264,12 +279,23 @@ class MeshCallController(
 
     fun stopScreenShare() {
         engine.stopScreenShare()
-        val camTrack = engine.localCameraTrack
-        _localVideoTrack.value = camTrack
-        videoSenders.values.forEach { sender ->
-            sender.setTrack(camTrack, false)
+        val restoreCamera = cameraEnabledBeforeScreenShare
+        cameraEnabledBeforeScreenShare = false
+        if (restoreCamera) {
+            val profile = AdaptiveBitratePolicy.profileForParticipantCount(_callState.value.participants.size + 1)
+            engine.resumeCameraCapture(profile)
+            val camTrack = engine.localCameraTrack
+            _localVideoTrack.value = camTrack
+            videoSenders.values.forEach { sender ->
+                sender.setTrack(camTrack, false)
+            }
+        } else {
+            _localVideoTrack.value = null
+            videoSenders.values.forEach { sender ->
+                sender.setTrack(null, false)
+            }
         }
-        _callState.update { it.copy(localScreenSharing = false) }
+        _callState.update { it.copy(localScreenSharing = false, localVideoEnabled = restoreCamera) }
         applyAdaptiveBitrateToAllPeers()
         broadcastMediaState()
     }
@@ -501,6 +527,9 @@ class MeshCallController(
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
                     val connected = state == PeerConnection.IceConnectionState.CONNECTED ||
                         state == PeerConnection.IceConnectionState.COMPLETED
+                    if (state == PeerConnection.IceConnectionState.FAILED) {
+                        runCatching { peerConnections[remotePeerId]?.restartIce() }
+                    }
                     _callState.update { current ->
                         val p = current.participants[remotePeerId] ?: return@update current
                         current.copy(participants = current.participants + (remotePeerId to p.copy(connected = connected)))
@@ -582,22 +611,29 @@ class MeshCallController(
     }
 
     private fun removePeer(peerId: String) {
-        peerConnections.remove(peerId)?.close()
+        _remoteVideoTracks.update { it - peerId }
+        peerConnections.remove(peerId)?.let { pc ->
+            runCatching { pc.close() }
+            runCatching { pc.dispose() }
+        }
         videoSenders.remove(peerId)
         pendingIceCandidates.remove(peerId)
-        _remoteVideoTracks.update { it - peerId }
         _callState.update { it.copy(participants = it.participants - peerId) }
     }
 
     private fun resetCallState() {
-        peerConnections.values.forEach { runCatching { it.close() } }
+        cameraEnabledBeforeScreenShare = false
+        _localVideoTrack.value = null
+        _remoteVideoTracks.value = emptyMap()
+        peerConnections.values.forEach { pc ->
+            runCatching { pc.close() }
+            runCatching { pc.dispose() }
+        }
         peerConnections.clear()
         videoSenders.clear()
         pendingIceCandidates.clear()
-        engine.stopLocalMedia()
         audioRouter.stopCallAudio()
-        _localVideoTrack.value = null
-        _remoteVideoTracks.value = emptyMap()
+        engine.release()
         _callState.value = ActiveCallState(status = CallSessionStatus.IDLE)
     }
 

@@ -142,4 +142,38 @@ class P2pCoreTest {
         val verified = GossipSyncEngine.verifyIncomingBatch(listOf(forged, m3))
         assertEquals(listOf(m3.packetId), verified.map { it.packetId })
     }
+
+    @Test
+    fun `RelayPowerPolicy adapts ping interval and active relay count for background modes`() {
+        val balancedFg = RelayPowerPolicy.forState(BackgroundMode.BALANCED, inForeground = true)
+        val balancedBg = RelayPowerPolicy.forState(BackgroundMode.BALANCED, inForeground = false)
+        assertTrue(balancedBg.pingIntervalSeconds > balancedFg.pingIntervalSeconds)
+        assertEquals(180L, balancedBg.pingIntervalSeconds)
+        assertEquals(1, balancedBg.maxActiveRelays)
+
+        val saverBg = RelayPowerPolicy.forState(BackgroundMode.BATTERY_SAVER, inForeground = false)
+        assertEquals(0, saverBg.maxActiveRelays)
+
+        val alwaysBg = RelayPowerPolicy.forState(BackgroundMode.ALWAYS_REACHABLE, inForeground = false)
+        assertEquals(90L, alwaysBg.pingIntervalSeconds)
+        assertEquals(2, alwaysBg.maxActiveRelays)
+
+        assertEquals(BackgroundMode.BALANCED, BackgroundMode.fromPrefValue(null))
+        assertEquals(BackgroundMode.BATTERY_SAVER, BackgroundMode.fromPrefValue("battery_saver"))
+        assertEquals(BackgroundMode.ALWAYS_REACHABLE, BackgroundMode.fromPrefValue("always_reachable"))
+    }
+
+    @Test
+    fun `RelayPowerPolicy reconnect backoff grows exponentially and caps at max delay`() {
+        assertEquals(5_000L, RelayPowerPolicy.computeReconnectDelayMs(attempt = 0))
+        assertEquals(10_000L, RelayPowerPolicy.computeReconnectDelayMs(attempt = 1))
+        assertEquals(20_000L, RelayPowerPolicy.computeReconnectDelayMs(attempt = 2))
+        assertEquals(300_000L, RelayPowerPolicy.computeReconnectDelayMs(attempt = 8))
+
+        val withPosJitter = RelayPowerPolicy.computeReconnectDelayMs(attempt = 2, jitterFraction = 0.2)
+        val withNegJitter = RelayPowerPolicy.computeReconnectDelayMs(attempt = 2, jitterFraction = -0.2)
+        assertEquals(24_000L, withPosJitter)
+        assertEquals(16_000L, withNegJitter)
+    }
 }
+
